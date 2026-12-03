@@ -6,21 +6,21 @@ import time
 import warnings
 import sys
 import math
+import numpy as np
 import torch
+from dataloaders.datasets import check_bird_checkpoint, official_bird_split
 import torch.multiprocessing as mp
 import torch.distributed as dist
 # own-defined library
 import utils.misc as misc
 from utils.util import AverageMeter, adjust_learning_rate, warmup_learning_rate, set_optimizer, save_model
-from utils.util import set_model, set_loader, accuracy
+from utils.util import set_loader_probing, accuracy, accumulation_window
 import torch.backends.cudnn as cudnn
-from timm.data.constants import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from torchvision import transforms, datasets
 from models.umae_cl import LaCViTNet, LinearClassifier, ConMAE
 import wandb
 
 def get_args_parser():
-    parser = argparse.ArgumentParser('Linear training', add_help=False)
+    parser = argparse.ArgumentParser('Linear training')
 
     # params
     parser.add_argument('--print_freq', type=int, default=6,
@@ -106,6 +106,9 @@ def get_args_parser():
     parser.add_argument('--model', type=str, default='mae_cl_base')
     parser.add_argument('--vit_model', default='vit_base_patch16', type=str, metavar='MODEL',
                         help='Name of model to train')
+    parser.add_argument('--data_folder', default='./datasets/', help='dataset root')
+    parser.add_argument('--bird_split', choices=['legacy', 'official'], default='legacy',
+                        help='CUB partition for both stages (legacy reproduces the original loaders)')
     parser.add_argument('--dataset', type=str, default='cifar100', help='dataset')
     parser.add_argument('--imagenet_folder', type=str, default='./datasets/imagenet/imagenet/data/CLS-LOC/',
                         help='path to custom dataset')
@@ -114,7 +117,7 @@ def get_args_parser():
 
     # distributed training parameters
 
-    parser.add_argument('--distributed', default=False, type=bool,
+    parser.add_argument('--distributed', default=False, type=misc.parse_bool, nargs='?', const=True,
                         help='whether distributed training')
     parser.add_argument('--world_size', default=1, type=int,
                         help='number of distributed processes')
@@ -133,7 +136,7 @@ def get_args_parser():
     opt.model_path = './saved_model/{}_linear/{}_models'.format(opt.method, opt.dataset)
 
     # set the path according to the environment
-    opt.data_folder = './datasets/'
+
 
     iterations = opt.lr_decay_epochs.split(',')
     opt.lr_decay_epochs = list([])
@@ -168,114 +171,23 @@ def get_args_parser():
             opt.n_cls = 1000
         elif opt.dataset == 'bird':
             opt.n_cls = 200
+        elif opt.dataset == 'flowers102':
+            opt.n_cls = 102
+        elif opt.dataset == 'oxfordpet':
+            opt.n_cls = 37
         else:
             raise ValueError('dataset not supported: {}'.format(opt.dataset))
 
+    if official_bird_split(opt):
+        opt.model_name += '_cub_official'
     opt.save_folder = os.path.join(opt.model_path, opt.model_name)
     if not os.path.isdir(opt.save_folder):
         os.makedirs(opt.save_folder)
 
     return opt
 
-def set_loader(opt,):
-    # construct data loader
-    if opt.dataset == 'cifar10':
-        mean = (0.4914, 0.4822, 0.4465)
-        std = (0.2023, 0.1994, 0.2010)
-    elif opt.dataset == 'cifar100':
-        mean = (0.5071, 0.4867, 0.4408)
-        std = (0.2675, 0.2565, 0.2761)
-    elif opt.dataset == 'imagenet':
-        mean = IMAGENET_DEFAULT_MEAN
-        std = IMAGENET_DEFAULT_STD
-    elif opt.dataset == 'bird':
-        mean = [0.4859, 0.4996, 0.4318]
-        std = [0.1750, 0.1739, 0.1859]
-    elif opt.dataset == 'caltech256':
-        mean = [0.485, 0.456, 0.406]
-        std = [0.229, 0.224, 0.225]
-    elif opt.dataset == 'flowers102':
-        mean = [0.485, 0.456, 0.406]
-        std = [0.229, 0.224, 0.225]
-    elif opt.dataset == 'oxfordpet':
-        mean = [0.485, 0.456, 0.406]
-        std = [0.229, 0.224, 0.225]
-    else:
-        raise ValueError('dataset not supported: {}'.format(opt.dataset))
-    normalize = transforms.Normalize(mean=mean, std=std)
-
-    train_transform = transforms.Compose([
-        transforms.RandomResizedCrop(size=224, scale=(0.2, 1.)),
-        transforms.RandomHorizontalFlip(),
-        transforms.ToTensor(),
-        normalize,
-    ])
-
-    val_transform = transforms.Compose([
-        transforms.Resize(size=(224,224)),
-        transforms.ToTensor(),
-        normalize,
-    ])
-
-    if opt.dataset == 'cifar10':
-        train_dataset = datasets.CIFAR10(root=opt.data_folder,
-                                         transform=train_transform,
-                                         download=True)
-        val_dataset = datasets.CIFAR10(root=opt.data_folder,
-                                       train=False,
-                                       transform=val_transform)
-    elif opt.dataset == 'cifar100':
-        train_dataset = datasets.CIFAR100(root=opt.data_folder,
-                                          transform=train_transform,
-                                          download=True)
-        val_dataset = datasets.CIFAR100(root=opt.data_folder,
-                                        train=False,
-                                        transform=val_transform)
-    elif opt.dataset == 'imagenet':
-        train_dataset = datasets.ImageFolder(root=opt.imagenet_folder+"train",
-                             transform=train_transform,
-                             )
-        val_dataset = datasets.ImageFolder(root=opt.imagenet_folder+'val',
-                                             transform=train_transform,
-                                             )
-        if opt.train_length != 1:
-            train_len = int(len(train_dataset) * opt.train_length)
-            train_dataset, _ = torch.utils.data.random_split(train_dataset, [train_len, len(train_dataset) - train_len ])
-    elif opt.dataset == 'bird':
-        train_dataset = datasets.ImageFolder(root='./datasets/cal_bird/CUB_200_2011/images/',
-                                             transform=train_transform,
-                                             )
-        train_dataset, val_dataset = torch.utils.data.random_split(train_dataset,[10609,1179])
-
-    elif opt.dataset == 'caltech256':
-        train_dataset = datasets.Caltech256(root=opt.data_folder,
-                                          transform=train_transform,
-                                          download=True)
-        val_dataset = datasets.Caltech256(root=opt.data_folder,
-                                        train=False,
-                                        transform=val_transform, download=True)
-
-    elif opt.dataset == 'flowers102':
-        train_dataset = datasets.Flowers102(root=opt.data_folder,
-                                          transform=train_transform,
-                                          download=True)
-        val_dataset = datasets.Flowers102(root=opt.data_folder,
-                                        split='test',
-                                        transform=val_transform,download=True)
-
-    elif opt.dataset == 'oxfordpet':
-        train_dataset = datasets.OxfordIIITPet(root=opt.data_folder,
-                                          transform=train_transform,
-                                          download=True)
-        val_dataset = datasets.OxfordIIITPet(root=opt.data_folder,
-                                             split='test', transform=val_transform,download=True)
-
-    else:
-        raise ValueError(opt.dataset)
-
-
-    return train_dataset, val_dataset
-
+def set_loader(opt):
+    return set_loader_probing(opt, flowers_split='test')
 
 
 def set_model(opt, load_ck=True):
@@ -288,7 +200,10 @@ def set_model(opt, load_ck=True):
 
     classifier = LinearClassifier(name=opt.model, num_classes=opt.n_cls)
 
+    if not load_ck:
+        return model, classifier, criterion
     ckpt = torch.load(opt.ckpt, map_location='cpu')
+    check_bird_checkpoint(opt, ckpt)
 
     state_dict = ckpt['model']
     new_state_dict = {}
@@ -298,11 +213,8 @@ def set_model(opt, load_ck=True):
     state_dict = new_state_dict
     cudnn.benchmark = True
 
-    if load_ck:
-        msg = model.load_state_dict(state_dict)
-        print("message of loading LaCViTNet model: \n", msg)
-    else:
-        print("Does not load contrastive learning, LaCViTNet weight.")
+    msg = model.load_state_dict(state_dict)
+    print("Loading stage-one weights:", msg)
 
     return model, classifier, criterion
 
@@ -314,20 +226,18 @@ def train_one_epoch(data_loader, model, classifier, criterion, optimizer, epoch,
     start = time.time()
 
 
+    device = next(classifier.parameters()).device
+    optimizer.zero_grad()
     for idx, (images, labels) in enumerate(data_loader):
-        images = images.cuda(non_blocking=True)
-        labels = labels.cuda(non_blocking=True)
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
         bsz = labels.shape[0]
 
-        warmup_learning_rate(args, epoch, idx, len(data_loader), optimizer)
+        warmup_learning_rate(args, epoch + 1, idx, len(data_loader), optimizer)
 
         # compute loss
-        if args.distributed:
-            with torch.no_grad():
-                features = model.module.encoder(images)
-        else:
-            with torch.no_grad():
-                features = model.encoder(images)
+        with torch.no_grad():
+            features = model.encoder(images)
 
         output = classifier(features)
         # if args.dataset == 'flowers102':
@@ -337,25 +247,24 @@ def train_one_epoch(data_loader, model, classifier, criterion, optimizer, epoch,
 
         losses.update(loss.item(), bsz)
         acc1, acc5 = accuracy(output, labels, topk=(1, 5))
-        top1.update(acc1[0], bsz)
+        top1.update(acc1.item(), bsz)
 
-        loss = loss / args.accum_iter
-        loss.backward()
+        group_size, update = accumulation_window(idx, len(data_loader), args.accum_iter)
+        (loss / group_size).backward()
 
-        if (idx + 1) % args.accum_iter == 0:
+        if update:
             # SGD
             optimizer.step()
             optimizer.zero_grad()
 
-        if args.distributed:
-            torch.cuda.synchronize()
+
 
         # measure elapsed time
         end = time.time()
 
         date_time = datetime.datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
 
-        if (idx + 1) % args.print_freq == 0:
+        if misc.is_main_process() and (idx + 1) % args.print_freq == 0:
             # print info
             log_info = 'Train: [{0}][{1}/{2}]\t' \
                        'lr {lr:.8f} \t' \
@@ -386,15 +295,13 @@ def validate(val_loader, model, classifier, criterion, args):
     with torch.no_grad():
         start = time.time()
         for idx, (images, labels) in enumerate(val_loader):
-            images = images.float().cuda()
-            labels = labels.cuda()
+            device = next(classifier.parameters()).device
+            images = images.to(device, dtype=torch.float32)
+            labels = labels.to(device)
             bsz = labels.shape[0]
 
             # forward
-            if args.distributed:
-                output = classifier(model.module.encoder(images))
-            else:
-                output = classifier(model.encoder(images))
+            output = classifier(model.encoder(images))
             # if args.dataset == 'flowers102':
             #     labels = labels - 1
             loss = criterion(output, labels)
@@ -402,13 +309,13 @@ def validate(val_loader, model, classifier, criterion, args):
             # update metric
             losses.update(loss.item(), bsz)
             acc1, acc5 = accuracy(output, labels, topk=(1, 5))
-            top1.update(acc1[0], bsz)
+            top1.update(acc1.item(), bsz)
 
             # measure elapsed time
             batch_time.update(time.time() - start)
             # end = time.time()
 
-            if idx % args.print_freq == 0:
+            if misc.is_main_process() and idx % args.print_freq == 0:
                 log_info = 'Test: [{0}][{1}/{2}]\t' \
                            'loss {loss.val:.5f} ({loss.avg:.5f})\t' \
                            'Acc@1 {top1.val:.5f} ({top1.avg:.5f}' \
@@ -423,8 +330,15 @@ def validate(val_loader, model, classifier, criterion, args):
                     f.flush()
 
 
-    print(' * Acc@1 {top1.avg:.5f}'.format(top1=top1))
-    return losses.avg, top1.avg
+    totals = torch.tensor([losses.sum, top1.sum, top1.count], dtype=torch.float64,
+                          device=next(classifier.parameters()).device)
+    if args.distributed:
+        dist.all_reduce(totals)
+    loss_sum, accuracy_sum, count = totals.tolist()
+    if count == 0:
+        raise ValueError("No validation examples")
+    print(f' * Acc@1 {accuracy_sum / count:.5f}')
+    return loss_sum / count, accuracy_sum / count
 
 def main(args):
     # prepare the distributed training
@@ -439,6 +353,7 @@ def main(args):
                       'disable data parallelism.')
     # device = torch.device(args.device)
     if args.distributed:
+        args.split_seed = args.seed if args.seed is not None else torch.randint(2**31, ()).item()
         NUM_GPUS = torch.cuda.device_count()
         ngpus_per_node = NUM_GPUS
         NUM_CPUS = torch.multiprocessing.cpu_count()
@@ -460,15 +375,17 @@ def main(args):
 
 def main_worker(rank, args):
     # ************************************************************
-    global best_acc
-    best_acc = 0
-    args.gpu = rank
+    best_acc = float("-inf")
+    args.gpu = rank if args.distributed or args.gpu is None else args.gpu
+    if torch.cuda.is_available():
+        torch.cuda.set_device(args.gpu)
+    if args.seed is not None:
+        torch.manual_seed(args.seed + rank)
+        np.random.seed(args.seed + rank)
 
     # ************************************************************
     # initial distribution training
-    print("Currently using GPU: {} for training".format(args.gpu))
-    if args.gpu is not None:
-        print("Use GPU: {} for training".format(args.gpu))
+
 
     ngpus_per_node = torch.cuda.device_count()
 
@@ -507,10 +424,7 @@ def main_worker(rank, args):
     # todo: need to modified to handle distributed training
     dataset_train, dataset_val = set_loader(args)
     # build model and criterion
-    model, classifier, criterion = set_model(args)
-
-    # build optimizer
-    optimizer = set_optimizer(args, classifier)
+    model, classifier, criterion = set_model(args, load_ck=args.resume is None)
 
     if args.log_dir is not None:
         os.makedirs(args.log_dir, exist_ok=True)
@@ -526,13 +440,11 @@ def main_worker(rank, args):
         sampler_train = torch.utils.data.DistributedSampler(
             dataset_train, num_replicas=num_tasks, rank=global_rank, shuffle=True
         )
-        sampler_val = torch.utils.data.DistributedSampler(
-            dataset_val, num_replicas=num_tasks, rank=global_rank, shuffle=True
-        )
+        sampler_val = range(global_rank, len(dataset_val), num_tasks)
         print("Sampler_train = %s" % str(sampler_train))
     else:
         sampler_train = torch.utils.data.RandomSampler(dataset_train)
-        sampler_val = torch.utils.data.RandomSampler(dataset_val)
+        sampler_val = torch.utils.data.SequentialSampler(dataset_val)
 
     # build dataloaders
     # todo: need to modified to handle distributed training
@@ -541,23 +453,19 @@ def main_worker(rank, args):
         num_workers=args.num_workers, pin_memory=True,
         drop_last=True,)
     data_loader_val = torch.utils.data.DataLoader(
-        dataset_val, sampler=sampler_val, batch_size=1024,
+        dataset_val, sampler=sampler_val, batch_size=args.batch_size,
         num_workers=args.num_workers, pin_memory=True,
-        drop_last=True, )
+        drop_last=False)
 
-    if not torch.cuda.is_available():
-        print('using CPU, this will be slow')
-    elif args.distributed:
-        if args.gpu is not None:
-            torch.cuda.set_device(args.gpu)
-            model.cuda(args.gpu)
-            model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu], find_unused_parameters=True)
-            model_without_ddp = model.module
-    elif args.gpu is not None:
-        # raise ValueError("Distributed training disable!")
-        # torch.cuda.set_device(args.gpu)
-        model = model.cuda(args.gpu)
-
+    device = torch.device('cuda', args.gpu) if torch.cuda.is_available() else torch.device('cpu')
+    print(f"Training the linear classifier on {device}")
+    model.to(device)
+    classifier.to(device)
+    criterion.to(device)
+    head = classifier
+    if args.distributed:
+        classifier = torch.nn.parallel.DistributedDataParallel(classifier, device_ids=[args.gpu])
+    optimizer = set_optimizer(args, classifier)
 
     eff_batch_size = args.batch_size * args.accum_iter * misc.get_world_size()
     if args.lr is None:  # only base_lr is specified
@@ -572,27 +480,24 @@ def main_worker(rank, args):
     # resume from checkpoint
     if args.resume is not None:
         print("Load model from %s" % args.resume)
-        state_dict = torch.load("%s" % args.resume)
-        new_state_dict = {}
-        for k, v in state_dict.items():
-            k = k.replace("module.", "")
-            new_state_dict[k] = v
-        state_dict = new_state_dict
-        msg = model.module.load_state_dict(state_dict['model'])
-        print("Loading LaCViTNet model : \n ", msg)
-        print("Sucessfully load LaCViTNet weight.")
+        checkpoint = torch.load(args.resume, map_location='cpu')
+        check_bird_checkpoint(args, checkpoint)
+        if 'classifier' not in checkpoint:
+            raise ValueError("This legacy checkpoint did not save the linear classifier. Use --ckpt to train a new head.")
+        model.load_state_dict(checkpoint['model'])
+        head.load_state_dict(checkpoint['classifier'])
+        optimizer.load_state_dict(checkpoint['optimizer'])
+        args.start_epoch = max(args.start_epoch, checkpoint['epoch'] + 1)
+        best_acc = checkpoint['best_acc']
 
     print(f"Start training for {args.epochs} epochs")
-
     start_time = time.time()
-    classifier = classifier.cuda()
-    criterion = criterion.cuda()
 
     # log data into wandb
     if misc.is_main_process() and args.wandb_enable:
         wandb.config.update(args)
 
-    for epoch in range(args.start_epoch, args.epochs+1):
+    for epoch in range(args.start_epoch, args.epochs):
         if args.distributed:
             data_loader_train.sampler.set_epoch(epoch)
 
@@ -608,56 +513,31 @@ def main_worker(rank, args):
 
 
         # eval for one epoch
-        val_loss, val_acc = validate(data_loader_val, model, classifier, criterion, args)
-
-        if val_acc > best_acc:
-            best_acc = val_acc.detach().cpu().item()
-            save_file = os.path.join(
-                args.save_folder, 'Best_ckpt_linear_epoch_{epoch}.pth'.format(epoch=epoch))
-            if args.distributed and misc.is_main_process():
+        val_loss, val_acc = None, None
+        improved = False
+        if not official_bird_split(args) or epoch == args.epochs - 1:
+            val_loss, val_acc = validate(data_loader_val, model, head, criterion, args)
+            improved = val_acc > best_acc
+            best_acc = max(best_acc, val_acc)
+        if misc.is_main_process():
+            state = dict(classifier=head.state_dict(), best_acc=best_acc)
+            if improved:
                 if args.wandb_enable:
                     wandb.run.summary["best_accuracy"] = best_acc
-            elif not args.distributed:
-                if args.wandb_enable:
-                    wandb.run.summary["best_accuracy"] = best_acc
-
-
-            if rank == 0 and args.distributed:
-                save_model(model_without_ddp, optimizer, args, epoch, save_file)
-            else:
-                save_model(model, optimizer, args, epoch, save_file)
-
-        if epoch % args.save_freq == 0:
-            save_file = os.path.join(
-                args.save_folder, 'ckpt_linear_epoch_{epoch}.pth'.format(epoch=epoch))
-            if rank == 0 and args.distributed:
-                save_model(model_without_ddp, optimizer, args, epoch, save_file)
-            else:
-                save_model(model, optimizer, args, epoch, save_file)
-
+                save_model(model, optimizer, args, epoch,
+                           os.path.join(args.save_folder, f'Best_ckpt_linear_epoch_{epoch}.pth'), **state)
+            if epoch % args.save_freq == 0:
+                save_model(model, optimizer, args, epoch,
+                           os.path.join(args.save_folder, f'ckpt_linear_epoch_{epoch}.pth'), **state)
 
         log_stats = {
-                     'Epoch': epoch,  'val_loss': val_loss, 'val_acc': val_acc.detach().cpu().item(),
+                     'Epoch': epoch,  'val_loss': val_loss, 'val_acc': val_acc,
                     'time': datetime.datetime.now().strftime("%m/%d/%Y, %H:%M:%S")}
 
-        if args.log_dir:
-            if args.distributed and misc.is_main_process():
-                if args.wandb_enable:
-                    wandb.log({"val_loss": val_loss, "train_loss": loss,
-                            "train_acc": acc, "val_acc": val_acc,
-                            "lr": optimizer.param_groups[0]["lr"]})
-                    wandb.watch(model.module, log='all', log_freq=13000)
-            elif not args.distributed:
-                if args.wandb_enable:
-                    wandb.log({"val_loss": val_loss, "train_loss": loss,
-                            "train_acc": acc, "val_acc": val_acc,
-                            "lr": optimizer.param_groups[0]["lr"]})
-                # wandb.log({"train_loss": loss})
-                # wandb.log({"train_acc": acc})
-                # wandb.log({"val_acc": val_acc})
-                # wandb.log({"lr": optimizer.param_groups[0]["lr"]})
-                    wandb.watch(model, log='all', log_freq=13000)
-
+        if args.log_dir and misc.is_main_process():
+            if args.wandb_enable:
+                wandb.log({"val_loss": val_loss, "train_loss": loss, "train_acc": acc,
+                           "val_acc": val_acc, "lr": optimizer.param_groups[0]["lr"]})
             print(log_stats)
             # if log_writer is not None:
             #     log_writer.flush()
@@ -686,14 +566,9 @@ def main_worker(rank, args):
 
 
     # save the last model
-    if args.distributed and rank == 0:
-        save_file = os.path.join(
-            args.save_folder, 'linear_last.pth')
-        save_model(model_without_ddp, optimizer, args, args.epochs, save_file)
-    else:
-        save_file = os.path.join(
-            args.save_folder, 'linear_last.pth')
-        save_model(model, optimizer, args, args.epochs, save_file)
+    if misc.is_main_process():
+        save_model(model, optimizer, args, args.epochs - 1, os.path.join(args.save_folder, 'linear_last.pth'),
+                   classifier=head.state_dict(), best_acc=best_acc)
 
     # clean up
     if args.distributed:

@@ -8,6 +8,7 @@ import warnings
 import sys
 import math
 import torch
+from dataloaders.datasets import check_bird_checkpoint, official_bird_split
 import torch.multiprocessing as mp
 import torch.distributed as dist
 import timm
@@ -17,18 +18,17 @@ import numpy as np
 
 # own-defined library
 import utils.misc as misc
-from models.model_wrapper import ModelWrapper
 from utils.util import AverageMeter, adjust_learning_rate, warmup_learning_rate, set_optimizer, save_model
-from utils.util import set_model, set_loader, set_loader_memory
+from utils.util import set_model, set_loader, accumulation_window
 
 
 assert timm.__version__ == "0.3.2"  # version check
 
-best_loss = 1000
+best_loss = float("inf")
 
 
 def get_args_parser():
-    parser = argparse.ArgumentParser('LaCViT contrastive training', add_help=False)
+    parser = argparse.ArgumentParser('LaCViT contrastive training')
 
     # Optimizer parameters
     parser.add_argument('--batch_size', default=128, type=int,
@@ -60,11 +60,13 @@ def get_args_parser():
                         help='Accumulate gradient iterations (for increasing the effective batch size under memory constraints)')
 
     # Dataset parameters
+    parser.add_argument('--bird_split', choices=['legacy', 'official'], default='legacy',
+                        help='CUB partition for both stages (legacy reproduces the original loaders)')
     parser.add_argument('--dataset', type=str, default='cifar100',
                         choices=['cifar10', 'cifar100','imagenet', 'path', 'bird','flowers102','oxfordpet','caltech256'], help='dataset')
-    # parser.add_argument('--mean', type=str, help='mean of dataset in path in form of str tuple')
-    # parser.add_argument('--std', type=str, help='std of dataset in path in form of str tuple')
-    parser.add_argument('--data_folder', type=str, default=None, help='path to custom dataset')
+    parser.add_argument('--mean', nargs=3, type=float, help='RGB means for a custom image folder')
+    parser.add_argument('--std', nargs=3, type=float, help='RGB standard deviations for a custom image folder')
+    parser.add_argument('--data_folder', type=str, default='./datasets/', help='path to custom dataset')
 
     parser.add_argument('--output_dir', default='./output_dir',
                         help='path where to save, empty for no saving')
@@ -113,7 +115,7 @@ def get_args_parser():
                         help='Use class token instead of global pool for classification')
 
     # distributed training parameters
-    parser.add_argument('--distributed', default=False, type=bool,
+    parser.add_argument('--distributed', default=False, type=misc.parse_bool, nargs='?', const=True,
                         help='whether distributed training')
     parser.add_argument('--world_size', default=1, type=int,
                         help='number of distributed processes')
@@ -147,7 +149,7 @@ def get_args_parser():
                         choices=['LaCViT', 'SimCLR', 'Npair'], help='choose method')
 
     # other setting
-    parser.add_argument('--imagenet_folder', type=str, default='./datasets/imagenet/imagenet/data/CLS-LOC/train',
+    parser.add_argument('--imagenet_folder', type=str, default='./datasets/imagenet/imagenet/data/CLS-LOC/',
                         help='path to imagenet dataset')
     parser.add_argument('--train_length', type=float, default=1,
                         help='length of training set')
@@ -170,7 +172,7 @@ def get_args_parser():
     parser.add_argument('--batch_n_cls', default=None, type=int,
                         help='Number of classes per batch')
     parser.add_argument('--batch_n', default=None, type=int,
-                        help='Number of batches')
+                        help='Examples per class in each Npair batch')
 
     return parser
 
@@ -190,26 +192,18 @@ def train_one_epoch(model: torch.nn.Module,
 
     for idx, (images, labels) in enumerate(data_loader):
         bsz = labels.shape[0]
-        if args.method == 'LaCViT' or args.method == 'SimCLR':
-            images = torch.cat([images[0], images[1]], dim=0)
-            if torch.cuda.is_available():
-                images = images.cuda(non_blocking=True)
-                labels = labels.cuda(non_blocking=True)
-            if (idx + 1) % args.accum_iter == 0:
-                warmup_learning_rate(args, epoch, idx, len(data_loader), optimizer)
-
-            # compute loss
-            features = model(images)
-            f1, f2 = torch.split(features, [bsz, bsz], dim=0)
-            features = torch.cat([f1.unsqueeze(1), f2.unsqueeze(1)], dim=1)
-        elif args.method == "Npair":
-            if torch.cuda.is_available():
-                images = images.cuda(non_blocking=True)
-                labels = labels.cuda(non_blocking=True)
-            if (idx + 1) % args.accum_iter == 0:
-                warmup_learning_rate(args, epoch, idx, len(data_loader), optimizer)
-            features = model(images)
-
+        group_size, update = accumulation_window(idx, len(data_loader), args.accum_iter)
+        two_views = args.method in ('LaCViT', 'SimCLR')
+        if two_views:
+            images = torch.cat(images, dim=0)
+        device = next(model.parameters()).device
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+        if update:
+            warmup_learning_rate(args, epoch + 1, idx, len(data_loader), optimizer)
+        features = model(images)
+        if two_views:
+            features = torch.stack(features.split(bsz, dim=0), dim=1)
 
         if args.method == 'LaCViT' or args.method == "Npair":
             loss = criterion(features, labels)
@@ -219,33 +213,31 @@ def train_one_epoch(model: torch.nn.Module,
             raise ValueError('contrastive method not supported: {}'.
                              format(args.method))
 
-        loss = loss / args.accum_iter
-        loss.backward()
+        (loss / group_size).backward()
 
         # update metric
         losses.update(loss.item(), bsz)
 
-        if (idx+1) % args.accum_iter == 0:
+        if update:
             # SGD
             # print(loss_accu)
             optimizer.step()
             optimizer.zero_grad()
 
-        if args.distributed:
-            torch.cuda.synchronize()
+
         # measure elapsed time
         end = time.time()
         date_time = datetime.datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
         # print info
 
-        if (idx + 1) % print_freq == 0 : #and idx % args.accum_iter == 0
+        if misc.is_main_process() and (idx + 1) % print_freq == 0:
             log_info = 'Train: [{0}][{1}/{2}]\t' \
                        'lr {lr:.8f} \t' \
                        'loss {loss:.5f}  \t' \
                        'loss_avg({loss_avg: .5f}) \t' \
                        ' {showtime} \n'.format(
                 epoch, idx + 1, len(data_loader),
-                lr=optimizer.param_groups[0]["lr"], loss=losses.val*args.accum_iter, loss_avg=losses.avg*args.accum_iter,
+                lr=optimizer.param_groups[0]["lr"], loss=losses.val, loss_avg=losses.avg,
                 showtime=date_time)
             print(log_info)
             sys.stdout.flush()
@@ -269,6 +261,7 @@ def main(args):
                       'disable data parallelism.')
     # device = torch.device(args.device)
     if args.distributed:
+        args.split_seed = args.seed if args.seed is not None else torch.randint(2**31, ()).item()
         NUM_GPUS = torch.cuda.device_count()
         ngpus_per_node = NUM_GPUS
         NUM_CPUS = torch.multiprocessing.cpu_count()
@@ -291,8 +284,20 @@ def main(args):
 
 def main_worker(rank, args):
     global best_loss
-    args.gpu = rank
-    print("Currently using GPU: {} for training".format(args.gpu))
+    args.gpu = rank if args.distributed or args.gpu is None else args.gpu
+    device = torch.device(args.device)
+    if device.type == 'cuda':
+        if torch.cuda.is_available():
+            device = torch.device('cuda', args.gpu if device.index is None else device.index)
+            torch.cuda.set_device(device)
+        else:
+            device = torch.device('cpu')
+    if args.distributed and device.type != 'cuda':
+        raise ValueError("Distributed training requires a CUDA device.")
+    if args.seed is not None:
+        torch.manual_seed(args.seed + rank)
+        np.random.seed(args.seed + rank)
+    print(f"Training on {device}")
 
     if args.distributed:
         ngpus_per_node = torch.cuda.device_count()
@@ -327,34 +332,9 @@ def main_worker(rank, args):
                     )
 
     # build dataset
-    if args.distributed:
-        if args.load_data_memory == True:
-            dataset_train = set_loader_memory(args)
-        else:
-            dataset_train = set_loader(args)
-    else:
-        if args.load_data_memory == True:
-            data_loader_train = set_loader_memory(args)
-        else:
-            data_loader_train = set_loader(args)
-
+    training_data = set_loader(args)
 
     model, criterion = set_model(args, project_flag=True)
-    optimizer = set_optimizer(args, model)
-
-
-    if args.resume is not None:
-        print("Load model from %s" % args.resume)
-        ckpt = torch.load("%s" % args.resume, map_location='cpu')
-        state_dict = ckpt['model']
-        new_state_dict = {}
-        for k, v in state_dict.items():
-            k = k.replace("module.", "")
-            new_state_dict[k] = v
-        state_dict = new_state_dict
-        msg = model.load_state_dict(state_dict)
-        print("Loading LaCViT model : \n ", msg)
-        print("Sucessfully load LaCViTNet weight.")
 
     # prepare the distributed training
     if args.distributed:  # :
@@ -364,44 +344,61 @@ def main_worker(rank, args):
         global_rank = misc.get_rank()
         print(f"Global rank is{global_rank}")
         sampler_train = torch.utils.data.DistributedSampler(
-            dataset_train, num_replicas=num_tasks, rank=global_rank, shuffle=True
+            training_data, num_replicas=num_tasks, rank=global_rank, shuffle=True
         )
         print("Sampler_train = %s" % str(sampler_train))
         # build dataloaders
         data_loader_train = torch.utils.data.DataLoader(
-            dataset_train, sampler=sampler_train,
+            training_data, sampler=sampler_train,
             batch_size=args.batch_size,
             num_workers=args.num_workers,
             pin_memory=args.pin_mem,
             drop_last=True,
         )
 
+    else:
+        data_loader_train = training_data
+
     # log training detail
     if args.log_dir is not None:
         os.makedirs(args.log_dir, exist_ok=True)
 
 
-    if not torch.cuda.is_available():
-        print('using CPU, this will be slow')
-    elif args.distributed:
-        if args.gpu is not None:
-            torch.cuda.set_device(args.gpu)
-            model.cuda(args.gpu)
-            model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu], find_unused_parameters=True)
-            model_without_ddp = model.module
-            # print("Model = %s" % str(model_without_ddp))
-        else:
-            model.cuda()
-            model = torch.nn.parallel.DistributedDataParallel(model)
-    elif args.gpu is not None:
-        # raise ValueError("Distributed training disable!")
-        # torch.cuda.set_device(args.gpu)
-        model = model.cuda(args.gpu)
+    model.to(device)
+    if args.distributed:
+        model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[device.index], find_unused_parameters=True)
 
     eff_batch_size = args.batch_size * args.accum_iter * misc.get_world_size()
 
-    if args.lr is None:  # only base_lr is specified
+    if args.lr is None:
         args.lr = args.blr * eff_batch_size / 256
+    if args.warm:
+        args.warmup_to = args.lr
+        if args.cosine:
+            eta_min = args.lr * (args.lr_decay_rate ** 3)
+            args.warmup_to = eta_min + (args.lr - eta_min) * (1 + math.cos(math.pi * args.warm_epochs / args.epochs)) / 2
+
+    optimizer = set_optimizer(args, model)
+    if args.resume is not None:
+        checkpoint = torch.load(args.resume, map_location='cpu')
+        check_bird_checkpoint(args, checkpoint)
+        restored_model = model.module if args.distributed else model
+        restored_model.load_state_dict({k.removeprefix('module.'): v for k, v in checkpoint['model'].items()})
+        optimizer.load_state_dict(checkpoint['optimizer'])
+        next_epoch = checkpoint.get('next_epoch')
+        if next_epoch is None:
+            # Legacy periodic checkpoints stored a zero-based epoch; final files stored the completed count.
+            if os.path.basename(args.resume).endswith('last.pth'):
+                next_epoch = checkpoint['epoch']
+            elif os.path.basename(args.resume).endswith('best.pth') and checkpoint['epoch'] == getattr(checkpoint.get('opt'), 'epochs', None):
+                if not args.start_epoch:
+                    raise ValueError("This legacy best checkpoint omitted the actual epoch. Set --start_epoch explicitly.")
+                next_epoch = args.start_epoch
+            else:
+                next_epoch = checkpoint['epoch'] + 1
+        args.start_epoch = max(args.start_epoch, next_epoch)
+        best_loss = checkpoint.get('best_loss', best_loss)
+
 
     print(f"The effective batch size is {eff_batch_size}")
     print("base lr: %.5e" % (args.lr * 256 / eff_batch_size))
@@ -417,7 +414,7 @@ def main_worker(rank, args):
 
     start_time = time.time()
     for epoch in range(args.start_epoch, args.epochs):
-        if args.resume and args.distributed:
+        if args.distributed:
             data_loader_train.sampler.set_epoch(epoch)
 
         adjust_learning_rate(args, optimizer, epoch)
@@ -434,33 +431,21 @@ def main_worker(rank, args):
         print('Epoch {}, total time {:.2f}'.format(epoch, time2 - time1))
 
 
-        if epoch % args.save_freq == 0:
-            save_file = os.path.join(
-                args.save_folder, 'ckpt_epoch_{epoch}.pth'.format(epoch=epoch))
-            if args.distributed:
-                if rank == 0:
-                    save_model(model.module, optimizer, args, epoch, save_file)
-            else:
-                save_model(model, optimizer, args, epoch, save_file)
+        if args.distributed:
+            epoch_loss = torch.tensor(loss, device=next(model.parameters()).device)
+            dist.all_reduce(epoch_loss)
+            loss = epoch_loss.item() / args.world_size
 
-        # no impact on the performance
-        if loss < best_loss:
-            best_loss = loss #.detach().cpu()
-            if args.distributed:
-                if rank == 0:
-                    save_file = os.path.join(
-                        args.save_folder, args.dataset + 'best.pth')
-                    save_model(model.module, optimizer, args, epoch, save_file)
-                    save_file = os.path.join(
-                    args.exchange_path, args.dataset + 'best.pth')
-                    save_model(model.module, optimizer, args, args.epochs, save_file)
-            else:
-                save_file = os.path.join(
-                        args.save_folder, args.dataset + 'best.pth')
-                save_model(model, optimizer, args, epoch, save_file)
-                save_file = os.path.join(
-                        args.exchange_path, args.dataset + 'best.pth')
-                save_model(model, optimizer, args, args.epochs, save_file)
+        improved = loss < best_loss
+        best_loss = min(best_loss, loss)
+        if misc.is_main_process():
+            encoder = model.module if args.distributed else model
+            checkpoint_info = dict(next_epoch=epoch + 1, best_loss=best_loss)
+            if epoch % args.save_freq == 0:
+                save_model(encoder, optimizer, args, epoch, os.path.join(args.save_folder, f'ckpt_epoch_{epoch}.pth'), **checkpoint_info)
+            if improved:
+                for folder in (args.save_folder, args.exchange_path):
+                    save_model(encoder, optimizer, args, epoch, os.path.join(folder, args.dataset + 'best.pth'), **checkpoint_info)
 
         log_stats = {
             'Epoch': epoch, 'Loss': loss, 'Lr': optimizer.param_groups[0]['lr'],
@@ -488,22 +473,11 @@ def main_worker(rank, args):
         with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
             f.write(json.dumps(other_ouput) + "\n")
 
-    # save the last model
-    if args.distributed:
-        if rank == 0:
-            save_file = os.path.join(
-                args.save_folder, 'last.pth')
-            save_model(model.module, optimizer, args, args.epochs, save_file)
-            save_file = os.path.join(
-                args.exchange_path, args.dataset + 'last.pth')
-            save_model(model.module, optimizer, args, args.epochs, save_file)
-    else:
-        save_file = os.path.join(
-            args.save_folder, 'last.pth')
-        save_model(model, optimizer, args, args.epochs, save_file)
-        save_file = os.path.join(
-            args.exchange_path, args.dataset + 'last.pth')
-        save_model(model, optimizer, args, args.epochs, save_file)
+    if misc.is_main_process():
+        encoder = model.module if args.distributed else model
+        for folder, filename in ((args.save_folder, 'last.pth'), (args.exchange_path, args.dataset + 'last.pth')):
+            save_model(encoder, optimizer, args, args.epochs - 1, os.path.join(folder, filename),
+                       next_epoch=args.epochs, best_loss=best_loss)
     if args.distributed and misc.is_main_process() and args.wandb_enable:
         wandb.finish()
 
@@ -532,15 +506,13 @@ if __name__ == '__main__':
         args.model_name = '{}_warm'.format(args.model_name)
         args.warmup_from = 0.01
         args.warm_epochs = 10
-        if args.cosine:
-            eta_min = args.lr * (args.weight_decay ** 3)
-            args.warmup_to = eta_min + (args.lr - eta_min) * (
-                    1 + math.cos(math.pi * args.warm_epochs / args.epochs)) / 2
-        else:
-            args.warmup_to = args.learning_rate
 
     if args.output_dir:
         Path(args.output_dir).mkdir(parents=True, exist_ok=True)
+
+    if official_bird_split(args):
+        args.model_name += '_cub_official'
+        args.exchange_path = os.path.join(args.exchange_path, 'cub_official')
 
     args.tb_folder = os.path.join(args.tb_save_path, args.model_name)
     if not os.path.isdir(args.tb_folder):
@@ -551,21 +523,5 @@ if __name__ == '__main__':
     args.save_folder = os.path.join(args.model_save_path, args.model_name)
     if not os.path.isdir(args.save_folder):
         os.makedirs(args.save_folder)
-
-    print(f"before {args.wandb_enable}")
-    args = ModelWrapper.read_and_insert_args(args)
-    print(f"after {args.wandb_enable}")
-
-    if args.n_cls is None:
-        if args.dataset == 'cifar10':
-            args.n_cls = 10
-        elif args.dataset == 'cifar100':
-            args.n_cls = 100
-        elif args.dataset == 'imagenet':
-            args.n_cls = 1000
-        elif args.dataset == 'bird':
-            args.n_cls = 200
-        else:
-            raise ValueError('dataset not supported: {}'.format(args.dataset))
 
     main(args)

@@ -21,7 +21,7 @@ python -m pip install -r requirements.txt
 
 ## Train SimMIM on CIFAR-100
 
-Run from the repository root. The first stage trains the encoder and writes `cifar100last.pth` to the specified exchange directory. The second stage opens that file to train and evaluate the task head.
+Run from the repository root. The first stage trains the encoder and writes `cifar100last.pth` to the specified exchange directory. The second stage opens that file to train and evaluate the task head. Its checkpoints contain the frozen encoder in `model` and the trained head in `classifier`. Use `--resume` with a new linear checkpoint to continue training. Older linear checkpoints only contain the encoder and can be used with `--ckpt` to train a new head.
 
 ```bash
 python main_LaCViT.py --model simmim_base_vit --method LaCViT --dataset cifar100 \
@@ -46,7 +46,11 @@ For the distributed contrastive recipe, append `--distributed True --dist_backen
 | data2vec | `data2vec_base` | `--data2vec_chkpt ./checkpoints/data2vec_base.pth` |
 | ViT | `vit_base_patch16_224` | See the [backbone constructors](models/umae_cl.py). |
 
-Use a distinct exchange directory for each backbone and dataset, then pass its checkpoint to [main_linear.py](main_linear.py). [main_LaCViT.py](main_LaCViT.py) also exposes `SimCLR` and `Npair` as alternative objectives.
+Use a distinct exchange directory for each backbone and dataset, then pass its checkpoint to [main_linear.py](main_linear.py). [main_LaCViT.py](main_LaCViT.py) also exposes `SimCLR` and `Npair` as alternative objectives. For single-process N-pair training, set `--batch_n_cls` (classes per batch) and `--batch_n` (examples per class) to at least two each.
+
+For a held-out CUB-200-2011 run, pass `--dataset bird --bird_split official` to **both** stages. Leave the archive’s `images.txt` and `train_test_split.txt` alongside its `images/` directory. Both stages train only on the official training images. The classifier evaluates the test images after the final epoch. Pass `--ckpt <exchange_path>/cub_official/birdlast.pth` to stage two. The loader checks the saved train/test assignment when loading an official-split checkpoint.
+
+The default `--bird_split legacy` retains the released protocol. Stage one uses all CUB labels, including those in the linear evaluator’s later random holdout. The release does not specify a Caltech256 evaluation split.
 
 To train the SimMIM cross-entropy baseline directly:
 

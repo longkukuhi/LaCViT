@@ -1,7 +1,6 @@
 import copy
 import torch
 from torch import nn
-from transformers import BertTokenizer, BertConfig, BertPreTrainedModel, BertModel, BertForMaskedLM
 from torch.nn import CrossEntropyLoss
 from timm.models.vision_transformer import Block
 from models import models_vit
@@ -119,6 +118,12 @@ class Vit(nn.Module):
 
     def forward(self, inputs):
         return self.encoder.forward_features(inputs)
+
+    def update_cls_num(self, num_classes):
+        self.encoder.reset_classifier(num_classes)
+
+    def forward_classfication(self, inputs):
+        return self.encoder(inputs)
 
 data2vec_config = { 'num_classes': 1000,
                     'drop_rate': 0,
@@ -353,16 +358,10 @@ class SupCEMAE(nn.Module):
     def forward_features(self, x):
         return self.encoder(x)
 
-class ConMAE(nn.Module):
-    def __init__(self, args, name='',):
-        super().__init__()
-        model_fun, dim_in = model_dict[name]
-        self.encoder = model_fun(args,)
-        self.out_dim = dim_in
-
-    def forward(self, x):
-        feats = self.encoder(x)
-        return feats
+class ConMAE(LaCViTNet):
+    def __init__(self, args, name=''):
+        super().__init__(args, name=name, project_flag=False)
+        self.out_dim = model_dict[name][1]
 
 
 class LinearClassifier(nn.Module):

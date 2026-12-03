@@ -1,8 +1,8 @@
 from __future__ import print_function
 
-import pandas as pd
 import torch.backends.cudnn as cudnn
 import math
+import os
 import numpy as np
 import torch
 import torch.optim as optim
@@ -11,7 +11,7 @@ from models.umae_cl import LaCViTNet, ConMAE
 from torchvision import transforms, datasets
 import torchvision
 from timm.data.constants import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from dataloaders.datasets import BalancedBatchSampler
+from dataloaders.datasets import BalancedBatchSampler, cub_indices, official_bird_split
 
 class TwoCropTransform:
     """Create two crops of the same image"""
@@ -101,7 +101,15 @@ def set_optimizer(opt, model):
     return optimizer
 
 
-def save_model(model, optimizer, opt, epoch, save_file):
+def accumulation_window(batch_index, total_batches, steps):
+    if steps < 1:
+        raise ValueError("accum_iter must be positive")
+    start = batch_index - batch_index % steps
+    size = min(steps, total_batches - start)
+    return size, batch_index + 1 == start + size
+
+
+def save_model(model, optimizer, opt, epoch, save_file, **extra_state):
     print('==> Saving...')
     state = {
         'opt': opt,
@@ -109,11 +117,20 @@ def save_model(model, optimizer, opt, epoch, save_file):
         'optimizer': optimizer.state_dict(),
         'epoch': epoch,
     }
+    state.update(extra_state)
     torch.save(state, save_file)
     del state
 
 
-def set_loader(opt):
+def split_dataset(dataset, lengths, opt):
+    seed = getattr(opt, 'split_seed', None)
+    if seed is None:
+        return torch.utils.data.random_split(dataset, lengths)
+    generator = torch.Generator().manual_seed(seed)
+    return torch.utils.data.random_split(dataset, lengths, generator=generator)
+
+
+def set_loader(opt, *, return_dataset=False):
     # construct data loader
     if opt.dataset == 'cifar10':
         mean = (0.4914, 0.4822, 0.4465)
@@ -137,8 +154,9 @@ def set_loader(opt):
         mean = [0.485, 0.456, 0.406]
         std = [0.229, 0.224, 0.225]
     elif opt.dataset == 'path':
-        mean = eval(opt.mean)
-        std = eval(opt.std)
+        if opt.mean is None or opt.std is None:
+            raise ValueError("The path dataset requires --mean and --std with three values each.")
+        mean, std = opt.mean, opt.std
 
     else:
         raise ValueError('dataset not supported: {}'.format(opt.dataset))
@@ -167,11 +185,11 @@ def set_loader(opt):
             train_dataset = datasets.ImageFolder(root=opt.data_folder,
                                                  transform=train_transform)
         elif opt.dataset == 'imagenet':
-            train_dataset = datasets.ImageFolder(root=opt.imagenet_folder + 'train',
+            train_dataset = datasets.ImageFolder(root=os.path.join(opt.imagenet_folder, 'train'),
                                                  transform=train_transform,
                                                  )
         elif opt.dataset == 'bird':
-            train_dataset = datasets.ImageFolder(root='./datasets/cal_bird/CUB_200_2011/images/',
+            train_dataset = datasets.ImageFolder(root=os.path.join(opt.data_folder, 'cal_bird/CUB_200_2011/images'),
                                                  transform=train_transform,
                                                  )
         elif opt.dataset == 'caltech256':
@@ -190,7 +208,7 @@ def set_loader(opt):
                                                    download=True)
         else:
             raise ValueError(opt.dataset)
-        train_sampler = BalancedBatchSampler(train_dataset, n_classes=opt.batch_n_cls, n_samples=opt.batch_n)
+
 
     else:
         if opt.dataset == 'cifar10':
@@ -205,11 +223,11 @@ def set_loader(opt):
             train_dataset = datasets.ImageFolder(root=opt.data_folder,
                                                 transform=TwoCropTransform(train_transform))
         elif opt.dataset == 'imagenet':
-            train_dataset = datasets.ImageFolder(root=opt.imagenet_folder+'train',
+            train_dataset = datasets.ImageFolder(root=os.path.join(opt.imagenet_folder, 'train'),
                                  transform=TwoCropTransform(train_transform),
                                  )
         elif opt.dataset == 'bird':
-            train_dataset = datasets.ImageFolder(root='./datasets/cal_bird/CUB_200_2011/images/',
+            train_dataset = datasets.ImageFolder(root=os.path.join(opt.data_folder, 'cal_bird/CUB_200_2011/images'),
                                                  transform=TwoCropTransform(train_transform),
                                                  )
         elif opt.dataset == 'caltech256':
@@ -233,15 +251,28 @@ def set_loader(opt):
 
 
 
+    if official_bird_split(opt):
+        training, _ = cub_indices(train_dataset, opt)
+        train_dataset = torch.utils.data.Subset(train_dataset, training)
+
     if opt.train_length != 1:
         train_len = int(len(train_dataset) * opt.train_length)
         # print(f"traing length is {train_len}")
-        train_dataset, _ = torch.utils.data.random_split(train_dataset, [train_len, len(train_dataset) - train_len])
+        train_dataset, _ = split_dataset(train_dataset, [train_len, len(train_dataset) - train_len], opt)
+
+    if getattr(opt, 'load_data_memory', False):
+        train_dataset = DatasetIntoMem(train_dataset)
+
+    if return_dataset:
+        return train_dataset
 
     if opt.distributed:
+        if opt.method == 'Npair':
+            raise ValueError('The Npair objective requires a class-balanced batch sampler; run it without --distributed.')
         return train_dataset
 
     if opt.method == 'Npair':
+        train_sampler = BalancedBatchSampler(train_dataset, n_classes=opt.batch_n_cls, n_samples=opt.batch_n)
         train_loader = torch.utils.data.DataLoader(
             train_dataset,
             num_workers=opt.num_workers, pin_memory=True, batch_sampler=train_sampler)
@@ -252,9 +283,9 @@ def set_loader(opt):
     print(f"This trianing uses {len(train_loader)*opt.batch_size} data. It is {opt.train_length} of whole dataset.")
     return train_loader
 
-import os
 class Cifar100PreGen:
     def __init__(self, path):
+        import pandas as pd
         self.all_labels = pd.read_csv(os.path.join(path, 'train_labels.csv'))
         self.train_img_path = os.path.join(path, 'train')
 
@@ -289,70 +320,12 @@ class DatasetIntoMem:
         return self.nb_samples
 
 def set_loader_memory(opt):
-    # construct data loader
-    if opt.dataset == 'cifar10':
-        mean = (0.4914, 0.4822, 0.4465)
-        std = (0.2023, 0.1994, 0.2010)
-    elif opt.dataset == 'cifar100':
-        mean = (0.5071, 0.4867, 0.4408)
-        std = (0.2675, 0.2565, 0.2761)
-    elif opt.dataset == 'imagenet':
-        mean = IMAGENET_DEFAULT_MEAN
-        std = IMAGENET_DEFAULT_STD
-    elif opt.dataset == 'path':
-        mean = eval(opt.mean)
-        std = eval(opt.std)
-    else:
-        raise ValueError('dataset not supported: {}'.format(opt.dataset))
-    normalize = transforms.Normalize(mean=mean, std=std)
+    """Return the preprocessed dataset for callers that build their own loader."""
+    from copy import copy
+    options = copy(opt)
+    options.load_data_memory = True
+    return set_loader(options, return_dataset=True)
 
-    train_transform = transforms.Compose([
-        transforms.RandomResizedCrop(size=opt.size, scale=(0.2, 1.)),
-        transforms.RandomHorizontalFlip(),
-        transforms.RandomApply([
-            transforms.ColorJitter(0.4, 0.4, 0.4, 0.1)
-        ], p=0.8),
-        transforms.RandomGrayscale(p=0.2),
-        transforms.ToTensor(),
-        normalize,
-    ])
-
-    if opt.dataset == 'cifar10':
-        train_dataset = datasets.CIFAR10(root=opt.data_folder,
-                                         transform=TwoCropTransform(train_transform),
-                                         download=True)
-    elif opt.dataset == 'cifar100':
-        train_dataset = datasets.CIFAR100(root=opt.data_folder,
-                                          transform=TwoCropTransform(train_transform),
-                                          download=True)
-    elif opt.dataset == 'path':
-        train_dataset = datasets.ImageFolder(root=opt.data_folder,
-                                            transform=TwoCropTransform(train_transform))
-    elif opt.dataset == 'imagenet':
-        train_dataset = datasets.ImageFolder(root=opt.imagenet_folder+'train',
-                             transform=TwoCropTransform(train_transform),
-                             )
-
-    else:
-        raise ValueError(opt.dataset)
-
-    train_sampler = None
-
-    train_loader = DatasetIntoMem(train_dataset)
-    # if opt.train_length != 1:
-    #     train_len = int(len(train_dataset) * opt.train_length)
-    #     # print(f"traing length is {train_len}")
-    #     train_dataset, _ = torch.utils.data.random_split(train_dataset, [train_len, len(train_dataset) - train_len])
-    #
-    # if opt.distributed:
-    #     return train_dataset
-    #
-    # train_loader = torch.utils.data.DataLoader(
-    #     train_dataset, batch_size=opt.batch_size, shuffle=(train_sampler is None),
-    #     num_workers=opt.num_workers, pin_memory=True, sampler=train_sampler)
-    #
-    # print(f"This trianing uses {len(train_loader)*opt.batch_size} data. It is {opt.train_length} of whole dataset.")
-    return train_loader
 
 def set_loader_split(opt, train=True, mode='pretrain'):
     mean = [0.4859, 0.4996, 0.4318]
@@ -381,17 +354,24 @@ def set_loader_split(opt, train=True, mode='pretrain'):
 
     if opt.dataset == 'bird':
         if mode == 'pretrain':
-            dataset = datasets.ImageFolder(root='./datasets/cal_bird/CUB_200_2011/images/',
+            dataset = datasets.ImageFolder(root=os.path.join(opt.data_folder, 'cal_bird/CUB_200_2011/images'),
                                                  transform=TwoCropTransform(train_transform),
                                                  )
         elif mode == 'linear':
-            dataset = datasets.ImageFolder(root='./datasets/cal_bird/CUB_200_2011/images/',
+            dataset = datasets.ImageFolder(root=os.path.join(opt.data_folder, 'cal_bird/CUB_200_2011/images'),
                                            transform=train_transform,
                                            )
         else:
             raise NotImplementedError
 
-    if opt.train_length == 1:
+    if official_bird_split(opt):
+        training, test = cub_indices(dataset, opt)
+        train_dataset = torch.utils.data.Subset(dataset, training)
+        val_dataset = torch.utils.data.Subset(dataset, test)
+        if opt.train_length != 1:
+            n = int(len(training) * opt.train_length)
+            train_dataset, _ = split_dataset(train_dataset, [n, len(training) - n], opt)
+    elif opt.train_length == 1:
         train_dataset, val_dataset = torch.utils.data.random_split(dataset,[10609,1179])
     else:
         train_len = int(10609*opt.train_length)
@@ -423,12 +403,11 @@ def set_model(opt, project_flag=True):
     #     model = apex.parallel.convert_syncbn_model(model)
 
     # model = model.cuda()
-    criterion = criterion.cuda()
     cudnn.benchmark = True
 
     return model, criterion
 
-def set_loader_probing(opt, loader=False):
+def set_loader_probing(opt, loader=False, flowers_split='val'):
     # construct data loader
     if opt.dataset == 'cifar10':
         mean = (0.4914, 0.4822, 0.4465)
@@ -483,35 +462,37 @@ def set_loader_probing(opt, loader=False):
                                         train=False,
                                         transform=val_transform)
     elif opt.dataset == 'imagenet':
-        train_dataset = datasets.ImageFolder(root=opt.imagenet_folder+"train",
+        train_dataset = datasets.ImageFolder(root=os.path.join(opt.imagenet_folder, 'train'),
                              transform=train_transform,
                              )
-        val_dataset = datasets.ImageFolder(root=opt.imagenet_folder+'val',
-                                             transform=train_transform,
+        val_dataset = datasets.ImageFolder(root=os.path.join(opt.imagenet_folder, 'val'),
+                                             transform=val_transform,
                                              )
         if opt.train_length != 1:
             train_len = int(len(train_dataset) * opt.train_length)
-            train_dataset, _ = torch.utils.data.random_split(train_dataset, [train_len, len(train_dataset) - train_len ])
+            train_dataset, _ = split_dataset(train_dataset, [train_len, len(train_dataset) - train_len], opt)
     elif opt.dataset == 'bird':
-        train_dataset = datasets.ImageFolder(root='../datasets/cal_bird/CUB_200_2011/images/',
+        train_dataset = datasets.ImageFolder(root=os.path.join(opt.data_folder, 'cal_bird/CUB_200_2011/images'),
                                              transform=train_transform,
                                              )
-        train_dataset, val_dataset = torch.utils.data.random_split(train_dataset,[10609,1179])
+        validation_images = datasets.ImageFolder(root=train_dataset.root, transform=val_transform)
+        if official_bird_split(opt):
+            training, test = cub_indices(train_dataset, opt)
+            train_dataset = torch.utils.data.Subset(train_dataset, training)
+        else:
+            train_dataset, holdout = split_dataset(train_dataset, [10609, 1179], opt)
+            test = holdout.indices
+        val_dataset = torch.utils.data.Subset(validation_images, test)
 
     elif opt.dataset == 'caltech256':
-        train_dataset = datasets.Caltech256(root=opt.data_folder,
-                                          transform=train_transform,
-                                          download=True)
-        val_dataset = datasets.Caltech256(root=opt.data_folder,
-                                        train=False,
-                                        transform=val_transform)
+        raise ValueError("Caltech256 has no built-in train/test split. An explicit evaluation split is required.")
 
     elif opt.dataset == 'flowers102':
         train_dataset = datasets.Flowers102(root=opt.data_folder,
                                           transform=train_transform,
                                           download=True)
         val_dataset = datasets.Flowers102(root=opt.data_folder,
-                                        split='val',
+                                        split=flowers_split,
                                         transform=val_transform, download=True)
 
     elif opt.dataset == 'oxfordpet':
@@ -533,7 +514,7 @@ def set_loader_probing(opt, loader=False):
             num_workers=opt.num_workers, pin_memory=True, sampler=train_sampler)
         val_loader = torch.utils.data.DataLoader(
             val_dataset, batch_size=256, shuffle=False,
-            num_workers=8, pin_memory=True)
+            num_workers=opt.num_workers, pin_memory=True)
 
         return train_loader, val_loader
 

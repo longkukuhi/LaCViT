@@ -18,7 +18,15 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from torch._six import inf
+from math import inf
+
+def parse_bool(value):
+    if value.lower() in ('true', '1'):
+        return True
+    if value.lower() in ('false', '0'):
+        return False
+    raise ValueError("expected true or false")
+
 
 class NoOp(object):
     """ useful for distributed training No-Ops """

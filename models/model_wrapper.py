@@ -7,7 +7,6 @@ from copy import deepcopy
 
 import multiprocessing
 import numpy as np
-import pandas as pd
 import torch
 from torch.nn import DataParallel
 from torch.nn.modules import BatchNorm2d

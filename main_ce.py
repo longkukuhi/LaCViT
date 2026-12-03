@@ -5,11 +5,12 @@ import argparse
 import time
 import math
 import torch
+from dataloaders.datasets import check_bird_checkpoint, official_bird_split
 import torch.backends.cudnn as cudnn
 import wandb
 from utils.util import AverageMeter
 from utils.util import adjust_learning_rate, warmup_learning_rate, accuracy
-from utils.util import set_optimizer, save_model, set_loader_probing
+from utils.util import set_optimizer, save_model, set_loader_probing, accumulation_window
 from models.umae_cl import SupCEMAE
 import numpy as np
 
@@ -38,6 +39,8 @@ def parse_option():
     # optimization
     parser.add_argument('--lr', type=float, default=0.2,
                         help='learning rate')
+    parser.add_argument('--lr_decay_epochs', type=lambda value: [int(x) for x in value.split(',')],
+                        default=[], help='comma-separated learning rate milestones')
     parser.add_argument('--lr_decay_rate', type=float, default=0.2,
                         help='decay rate for learning rate')
     parser.add_argument('--weight_decay', type=float, default=1e-4,
@@ -49,6 +52,11 @@ def parse_option():
     parser.add_argument('--model', type=str, default='mae_cl_base')
     parser.add_argument('--vit_model', default='vit_base_patch16', type=str, metavar='MODEL',
                         help='Name of model to train')
+    parser.add_argument('--data_folder', default='./datasets/', help='dataset root')
+    parser.add_argument('--imagenet_folder', default='./datasets/imagenet/imagenet/data/CLS-LOC/')
+    parser.add_argument('--train_length', type=float, default=1)
+    parser.add_argument('--bird_split', choices=['legacy', 'official'], default='legacy',
+                        help='CUB partition for both stages (legacy reproduces the original loaders)')
     parser.add_argument('--dataset', type=str, default='cifar100', help='dataset')
     parser.add_argument('--mae_chkpt_dir', default='./checkpoints/mae_finetuned_vit_base.pth', type=str,
                         help='checkpoint path for mae model')
@@ -88,7 +96,6 @@ def parse_option():
     opt = parser.parse_args()
 
     # set the path according to the environment
-    opt.data_folder = './datasets/'
     opt.model_path = './saved_model/ce/{}_models'.format(opt.dataset)
 
 
@@ -116,6 +123,8 @@ def parse_option():
 
 
 
+    if official_bird_split(opt):
+        opt.model_name += '_cub_official'
     opt.save_folder = os.path.join(opt.model_path, opt.model_name)
     if not os.path.isdir(opt.save_folder):
         os.makedirs(opt.save_folder)
@@ -129,6 +138,10 @@ def parse_option():
             opt.n_cls = 1000
         elif opt.dataset == 'bird':
             opt.n_cls = 200
+        elif opt.dataset == 'flowers102':
+            opt.n_cls = 102
+        elif opt.dataset == 'oxfordpet':
+            opt.n_cls = 37
         else:
             raise ValueError('dataset not supported: {}'.format(opt.dataset))
 
@@ -164,8 +177,9 @@ def train(train_loader, model, criterion, optimizer, epoch, opt):
     for idx, (images, labels) in enumerate(train_loader):
         data_time.update(time.time() - end)
 
-        images = images.cuda(non_blocking=True)
-        labels = labels.cuda(non_blocking=True)
+        device = next(model.parameters()).device
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
         bsz = labels.shape[0]
 
         # # warm-up learning rate
@@ -177,15 +191,15 @@ def train(train_loader, model, criterion, optimizer, epoch, opt):
         loss = criterion(output, labels)
 
         # SGD
-        loss = loss / opt.accum_iter
-        loss.backward()
+        group_size, update = accumulation_window(idx, len(train_loader), opt.accum_iter)
+        (loss / group_size).backward()
 
         # update metric
         losses.update(loss.item(), bsz)
         acc1, acc5 = accuracy(output, labels, topk=(1, 5))
-        top1.update(acc1[0], bsz)
+        top1.update(acc1.item(), bsz)
 
-        if (idx + 1) % opt.accum_iter == 0:
+        if update:
             # SGD
             # print(loss_accu)
             optimizer.step()
@@ -206,8 +220,8 @@ def train(train_loader, model, criterion, optimizer, epoch, opt):
                   'Acc@1 {top1.val:.3f} ({top1.avg:.3f})'.format(
                    epoch, idx + 1, len(train_loader), batch_time=batch_time,
                     lr=optimizer.param_groups[0]["lr"],
-                   data_time=data_time, loss=losses.val* opt.accum_iter,
-                   loss_avg=losses.avg* opt.accum_iter, top1=top1))
+                   data_time=data_time, loss=losses.val,
+                   loss_avg=losses.avg, top1=top1))
             sys.stdout.flush()
 
     return losses.avg, top1.avg
@@ -224,8 +238,9 @@ def validate(val_loader, model, criterion, opt):
     with torch.no_grad():
         end = time.time()
         for idx, (images, labels) in enumerate(val_loader):
-            images = images.float().cuda()
-            labels = labels.cuda()
+            device = next(model.parameters()).device
+            images = images.to(device, dtype=torch.float32)
+            labels = labels.to(device)
             bsz = labels.shape[0]
 
             # forward
@@ -235,7 +250,7 @@ def validate(val_loader, model, criterion, opt):
             # update metric
             losses.update(loss.item(), bsz)
             acc1, acc5 = accuracy(output, labels, topk=(1, 5))
-            top1.update(acc1[0], bsz)
+            top1.update(acc1.item(), bsz)
 
             # measure elapsed time
             batch_time.update(time.time() - end)
@@ -275,10 +290,16 @@ def main():
     # build optimizer
     optimizer = set_optimizer(opt, model)
 
+    start_epoch = 1
     if opt.resume is not None:
         print("Load model from %s" % opt.resume)
-        state_dict = torch.load("%s" % opt.resume)
-        msg = model.load_state_dict(state_dict['model'])
+        state_dict = torch.load(opt.resume, map_location='cpu')
+        check_bird_checkpoint(opt, state_dict)
+        unwrapped_model = model.module if isinstance(model, torch.nn.DataParallel) else model
+        unwrapped_model.load_state_dict({k.removeprefix('module.'): v for k, v in state_dict['model'].items()})
+        optimizer.load_state_dict(state_dict['optimizer'])
+        start_epoch = state_dict['epoch'] + 1
+        best_acc = state_dict.get('best_acc', 0)
         print("Sucessfully load SupConNet weight.")
 
 
@@ -300,7 +321,7 @@ def main():
                     )
 
     # training routine
-    for epoch in range(1, opt.epochs + 1):
+    for epoch in range(start_epoch, opt.epochs + 1):
         adjust_learning_rate(opt, optimizer, epoch)
 
         # train for one epoch
@@ -315,16 +336,18 @@ def main():
         # logger.log_value('learning_rate', optimizer.param_groups[0]['lr'], epoch)
 
         # evaluation
-        val_loss, val_acc = validate(val_loader, model, criterion, opt)
+        val_loss, val_acc = None, None
+        if not official_bird_split(opt) or epoch == opt.epochs:
+            val_loss, val_acc = validate(val_loader, model, criterion, opt)
         # logger.log_value('val_loss', loss, epoch)
         # logger.log_value('val_acc', val_acc, epoch)
 
-        if val_acc > best_acc:
+        if val_acc is not None and val_acc > best_acc:
             best_acc = val_acc
             # save the last model
             save_file = os.path.join(
                 opt.save_folder, 'best.pth')
-            save_model(model, optimizer, opt, opt.epochs, save_file)
+            save_model(model, optimizer, opt, epoch, save_file, best_acc=best_acc)
 
         if opt.wandb_enable:
             wandb.log({"trian_loss":train_loss, "val_loss": val_loss,
@@ -334,12 +357,12 @@ def main():
         if epoch % opt.save_freq == 0:
             save_file = os.path.join(
                 opt.save_folder, 'ckpt_epoch_{epoch}.pth'.format(epoch=epoch))
-            save_model(model, optimizer, opt, epoch, save_file)
+            save_model(model, optimizer, opt, epoch, save_file, best_acc=best_acc)
 
     # save the last model
     save_file = os.path.join(
         opt.save_folder, 'last.pth')
-    save_model(model, optimizer, opt, opt.epochs, save_file)
+    save_model(model, optimizer, opt, opt.epochs, save_file, best_acc=best_acc)
 
     print('best accuracy: {:.2f}'.format(best_acc))
 
