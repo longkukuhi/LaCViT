@@ -2,6 +2,12 @@
 
 LaCViT adapts a pretrained vision transformer to a labelled image dataset in two stages. It first tunes the representation with a label-aware contrastive objective, then trains a classification head using that representation. The repository also includes a conventional cross-entropy baseline. [Paper](https://arxiv.org/abs/2303.18013).
 
+## Contact
+
+I completed my PhD at the University of Glasgow and have since left the university. I no longer receive email at my Glasgow address. If you have questions about this work, please email me at <longkukuhi@gmail.com>.
+
+— Zijun Long
+
 ## Prepare the environment and data
 
 The original environment used **Python 3.9, PyTorch 1.12.0 and timm 0.3.2**. Install the matching torchvision build for your CUDA environment, then install the remaining dependencies. The training script checks the timm version. Apply the [upstream timm compatibility fix](https://github.com/rwightman/pytorch-image-models/issues/420#issuecomment-776459842) when using this combination.
